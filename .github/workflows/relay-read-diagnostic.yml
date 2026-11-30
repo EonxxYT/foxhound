@@ -20,7 +20,7 @@ jobs:
       FOXHOUND_BASELINE: 7281175102a5c5347380e3fb550962dfe6b73986
       RUST_TOOLCHAIN: 1.98.1-x86_64-pc-windows-msvc
       RUST_TARGET: x86_64-pc-windows-msvc
-      CARGO_TARGET_DIR: ${{ runner.temp }}\foxhound-relay-target
+      CARGO_TARGET_DIR: ${{ github.workspace }}\foxhound-relay-target
 
     defaults:
       run:
