@@ -1,0 +1,118 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -4293,7 +4293,83 @@
+ /// time flights have landed. Counted as a settle for `why`, and its time
+ /// as waiting for the card. The caller may hold the submission lock: the
+ /// thread that lands flights never takes it.
++// Experimental instrumentation only. The normal relay predicate alone ends the wait.
++static RELAY_READ_PROBE: [std::sync::atomic::AtomicU64; 7] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
++
++fn relay_read_probe_enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_DIAG_RELAY_READ").is_some_and(|v| v == "1"))
++}
++
++fn relay_read_probe(runs: &[&HostList], wait: impl FnOnce(&dyn Fn(&Line))) {
++    // Match the existing relay-2 dependency test for observation only.
++    // Limit both the input size and the number of evaluations under LINE.
++    let bounded = runs.len() <= 256
++        && runs.iter().map(|list| list.deferred().copies.len()).sum::<usize>() <= 4096;
++    let checks = std::cell::Cell::new(0u64);
++    let saw_blocked = std::cell::Cell::new(false);
++    let cleared = std::cell::Cell::new(None::<std::time::Instant>);
++    let probe_us = std::cell::Cell::new(0u64);
++    let started = std::time::Instant::now();
++    wait(&|line| {
++        if !bounded || checks.get() >= 8 || cleared.get().is_some() {
++            return;
++        }
++        // Empty at the final observation cannot demonstrate an early clear.
++        if line.line.is_empty() && !line.settling {
++            return;
++        }
++        if line.line.len() > 256 || line.written.len() > 256 || line.landing.len() > 256 {
++            return;
++        }
++        let now = std::time::Instant::now();
++        checks.set(checks.get() + 1);
++        if blocked_by(&line.written, runs, false).is_none()
++            && !card_steps::copied_read(&card_steps::copies(line), runs)
++        {
++            if saw_blocked.get() {
++                cleared.set(Some(std::time::Instant::now()));
++            }
++        } else {
++            saw_blocked.set(true);
++        }
++        probe_us.set(probe_us.get() + now.elapsed().as_micros() as u64);
++    });
++    let ended = std::time::Instant::now();
++    let tail = cleared.get().map(|at| (ended - at).as_micros() as u64);
++    let values = [
++        1,
++        (ended - started).as_micros() as u64,
++        checks.get(),
++        probe_us.get(),
++        u64::from(tail.is_some()),
++        tail.unwrap_or(0),
++        u64::from(tail.is_none()),
++    ];
++    for (counter, value) in RELAY_READ_PROBE.iter().zip(values) {
++        counter.fetch_add(value, Ordering::Relaxed);
++    }
++}
++
++fn log_relay_read_probe() {
++    if !relay_read_probe_enabled() {
++        return;
++    }
++    let [settles, settle_us, checks, probe_us, observed, tail_us, inconclusive] =
++        RELAY_READ_PROBE.each_ref().map(|counter| counter.swap(0, Ordering::Relaxed));
++    if settles != 0 {
++        tracing::info!(settles, settle_us, checks, probe_us, observed, tail_us, inconclusive,
++            "relay-1 title-read settle observations");
++    }
++}
++
++
+ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
++    relay_wait_observed(why, done, |_| {});
++}
++
++fn relay_wait_observed(why: usize, done: impl Fn(&Line) -> bool, observe: impl Fn(&Line)) {
+     let mut line = line();
+     if done(&line) {
+         return;
+@@ -4312,6 +4388,7 @@
+         _ => "waiting for landings: another reason",
+     });
+     while !done(&line) {
++        observe(&line);
+         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+     }
+     drop(line);
+@@ -4578,6 +4655,7 @@
+         s[14],
+     );
+     {
++        log_relay_read_probe();
+         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
+         tracing::info!(
+             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
+@@ -6899,7 +6977,13 @@
+                     blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
+                 });
+             } else {
++                if why == WHY_READ && relay() && relay_read_probe_enabled() {
++                    relay_read_probe(runs, |observe| {
++                        relay_wait_observed(why, |line| line.line.is_empty() && !line.settling, observe);
++                    });
++                } else {
+-                self.settle(&mut submitted, why);
++                    self.settle(&mut submitted, why);
++                }
+             }
+         }
+         ahead.part(13);
