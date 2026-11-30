@@ -1,0 +1,111 @@
+name: Foxhound relay-read diagnostic
+
+on:
+  push:
+    branches:
+      - 'diag/relay-read-observation'
+    paths:
+      - '.github/workflows/relay-read-diagnostic.yml'
+      - 'relay-read-observation.patch'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'EonxxYT/foxhound'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      FOXHOUND_BASELINE: 7281175102a5c5347380e3fb550962dfe6b73986
+      RUST_TOOLCHAIN: 1.98.1-x86_64-pc-windows-msvc
+      RUST_TARGET: x86_64-pc-windows-msvc
+      CARGO_TARGET_DIR: ${{ runner.temp }}\foxhound-relay-target
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the source baseline and apply the diagnostic patch
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:GITHUB_SHA) {
+            throw "Checkout does not match the workflow commit"
+          }
+          git merge-base --is-ancestor $env:FOXHOUND_BASELINE HEAD
+          if ($LASTEXITCODE -ne 0) { throw "Pinned baseline is not an ancestor" }
+          $changed = @(git diff --name-only $env:FOXHOUND_BASELINE HEAD)
+          if ($LASTEXITCODE -ne 0) { throw "Cannot compare source with the pinned baseline" }
+          $expected = @('.github/workflows/relay-read-diagnostic.yml', 'relay-read-observation.patch')
+          if ($changed.Count -ne $expected.Count -or @(Compare-Object $expected $changed).Count -ne 0) {
+            throw "The pinned source tree differs outside the two diagnostic input files"
+          }
+          git apply --check --whitespace=error-all relay-read-observation.patch
+          if ($LASTEXITCODE -ne 0) { throw "Patch validation failed" }
+          git apply --whitespace=error-all relay-read-observation.patch
+          if ($LASTEXITCODE -ne 0) { throw "Patch application failed" }
+          git diff --check
+          if ($LASTEXITCODE -ne 0) { throw "Source diff whitespace check failed" }
+          $patched = @(git diff --name-only)
+          if ($LASTEXITCODE -ne 0 -or $patched.Count -ne 1 -or $patched[0] -ne 'crates/victory-gpu/src/host.rs') {
+            throw "Expected only host.rs to change"
+          }
+
+      - name: Provision the pinned Windows Rust toolchain
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { throw "Pinned Rust toolchain installation failed" }
+          rustup run $env:RUST_TOOLCHAIN rustc -Vv
+          if ($LASTEXITCODE -ne 0) { throw "rustc version check failed" }
+          rustup run $env:RUST_TOOLCHAIN cargo -V
+          if ($LASTEXITCODE -ne 0) { throw "Cargo version check failed" }
+
+      - name: Check and build diagnostics
+        run: |
+          rustup run $env:RUST_TOOLCHAIN cargo check --locked --profile diag --target $env:RUST_TARGET -p victory --features diagnostics
+          if ($LASTEXITCODE -ne 0) { throw "Diagnostic compile check failed" }
+          rustup run $env:RUST_TOOLCHAIN cargo build --locked --profile diag --target $env:RUST_TARGET -p victory --features diagnostics
+          if ($LASTEXITCODE -ne 0) { throw "Diagnostic executable build failed" }
+
+      - name: Run non-game submission range unit tests
+        run: |
+          rustup run $env:RUST_TOOLCHAIN cargo test --locked --profile diag --target $env:RUST_TARGET -p victory-gpu --lib --features diagnostics written_spans_tests
+          if ($LASTEXITCODE -ne 0) { throw "Submission range unit tests failed" }
+
+      - name: Stage executable and build provenance
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'foxhound-relay-artifact'
+          New-Item -ItemType Directory -Path $output | Out-Null
+          $exe = Join-Path $output 'victory-diag.exe'
+          Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "$env:RUST_TARGET/diag/victory.exe") -Destination $exe -ErrorAction Stop
+          $rust = rustup run $env:RUST_TOOLCHAIN rustc -V
+          if ($LASTEXITCODE -ne 0) { throw "Cannot read compiler version" }
+          $cargo = rustup run $env:RUST_TOOLCHAIN cargo -V
+          if ($LASTEXITCODE -ne 0) { throw "Cannot read Cargo version" }
+          [ordered]@{
+            repository = $env:GITHUB_REPOSITORY
+            commit = $env:GITHUB_SHA
+            baseline = $env:FOXHOUND_BASELINE
+            run_id = $env:GITHUB_RUN_ID
+            target = $env:RUST_TARGET
+            rustc = $rust
+            cargo = $cargo
+            profile = 'diag'
+            features = 'diagnostics'
+            patch_sha256 = (Get-FileHash relay-read-observation.patch).Hash
+            executable_sha256 = (Get-FileHash $exe).Hash
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'build-provenance.json')
+
+      - name: Upload diagnostic executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: foxhound-relay-read-diagnostic-windows-x64
+          path: ${{ runner.temp }}/foxhound-relay-artifact/
+          if-no-files-found: error
+          retention-days: 14
